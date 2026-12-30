@@ -1,4 +1,4 @@
 # Libraries that Sanctum, Satchel, Script and Grimoire share.
 [workspace]
-members = ["theme", "update"]
+members = ["icon", "kit", "theme", "update"]
 resolver = "3"
