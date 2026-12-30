@@ -7,6 +7,8 @@
 
 #[cfg(windows)]
 pub mod crypto;
+mod updates;
+pub use updates::{News, State, Updates};
 
 /// A program that can be updated.
 #[derive(Clone, Debug)]
@@ -289,6 +291,53 @@ mod windows {
             for v in ["0.10.0", "1.0.0"] {
                 assert_eq!(check(&App { version: v.into(), ..r.app.clone() }).unwrap(), None);
             }
+        }
+
+        #[test]
+        fn a_program_is_told_step_by_step() {
+            let r = Rig::new("steps");
+            let mut u = Updates::new(r.app.clone(), r.exe.parent().unwrap().into());
+            // The tests themselves were built here.
+            assert!(!u.possible());
+            u.start(true);
+            assert_eq!(u.state, State::None);
+            u.exe = r.exe.clone();
+            let wait = |u: &mut Updates| {
+                for _ in 0..200 {
+                    if let Some(n) = u.poll() {
+                        return Some(n);
+                    }
+                    if u.state == State::None {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                panic!("no answer");
+            };
+            // Nothing is there yet: only of interest to someone who asked.
+            u.start(true);
+            assert_eq!(wait(&mut u), None);
+            u.look(true);
+            assert!(matches!(wait(&mut u), Some(News::Failed(_))));
+            assert!(!u.stamp.exists());
+            r.publish(list(&r.key, "thing", "1.0.0", b"new").unwrap(), "1.0.0", b"bad", 0);
+            u.start(false);
+            assert_eq!(u.state, State::None);
+            u.start(true);
+            assert_eq!(wait(&mut u), Some(News::Found("1.0.0".into())));
+            u.install();
+            assert!(matches!(wait(&mut u), Some(News::Failed(_))) && matches!(u.state, State::Found(_)));
+            r.publish(list(&r.key, "thing", "1.0.0", b"new").unwrap(), "1.0.0", b"new", 0);
+            u.install();
+            assert_eq!(wait(&mut u), Some(News::Installed("1.0.0".into())));
+            assert_eq!(fs::read(&r.exe).unwrap(), b"new");
+            // The new version finds nothing, and doesn't look again today.
+            let mut u = Updates::new(App { version: "1.0.0".into(), ..r.app.clone() }, r.exe.parent().unwrap().into());
+            u.exe = r.exe.clone();
+            u.look(true);
+            assert_eq!(wait(&mut u), Some(News::Newest));
+            u.start(true);
+            assert_eq!(u.state, State::None);
         }
 
         #[test]

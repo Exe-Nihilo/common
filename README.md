@@ -12,7 +12,8 @@ folder next to this one. Written without any third-party libraries.
 
 ## Updates
 
-A program asks `https://github.com/<repo>/releases/latest` for `update.txt`. That
+Programs use `Updates`, which looks once a day and tells what to show. A program
+asks `https://github.com/<repo>/releases/latest` for `update.txt`. That
 names a version and the checksum of the program, and is signed. Only if the
 signature fits the key built into the program, the version is newer and the
 checksum is right, the new program takes the place of the old one. Windows that are
