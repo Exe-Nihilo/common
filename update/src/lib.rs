@@ -154,8 +154,9 @@ mod windows {
         (0..20).map(|n| beside(exe, &format!(".old{n}")))
     }
 
-    /// Windows doesn't let a running program be overwritten, but renamed.
-    fn place(exe: &Path, data: &[u8]) -> Result<(), String> {
+    /// Puts a program in the place of `exe`, all of it or nothing. Windows
+    /// doesn't let a running program be overwritten, but renamed.
+    pub fn place(exe: &Path, data: &[u8]) -> Result<(), String> {
         let why = |e: std::io::Error| format!("Can't replace {}: {e}", exe.display());
         let part = beside(exe, ".part");
         // Nobody else can open it, which also keeps two windows apart.
@@ -413,6 +414,9 @@ mod other {
         Err("Updates are only for Windows".into())
     }
     pub fn install(_: &App, _: &Release, _: &Path) -> Result<(), String> {
+        Err("Updates are only for Windows".into())
+    }
+    pub fn place(_: &Path, _: &[u8]) -> Result<(), String> {
         Err("Updates are only for Windows".into())
     }
     pub fn clean(_: &Path) {}
