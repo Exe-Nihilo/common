@@ -1,4 +1,4 @@
-# Libraries that Sanctum, Satchel, Script and Grimoire share.
+# Libraries that Sanctum, Satchel, Script and Codex share.
 [workspace]
 members = ["icon", "kit", "theme", "update"]
 resolver = "3"

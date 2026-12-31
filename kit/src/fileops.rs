@@ -285,6 +285,36 @@ pub fn clip_text(w: H, s: &str) {
     }
 }
 
+/// Copies the picture in a file, not the file. False leaves the clipboard alone.
+pub fn clip_picture(w: H, file: &Path) -> bool {
+    let Some((wide_, high, px)) = crate::gfx::picture_file(file) else { return false };
+    // A header, then the rows from the bottom up. 1 = one layer, 32 bits.
+    let mut b: Vec<u8> = [40, wide_, high, 1 | 32 << 16, 0, px.len() as i32 * 4, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()).collect();
+    b.reserve(px.len() * 4);
+    for row in px.chunks(wide_ as usize).rev() {
+        b.extend(row.iter().flat_map(|p| p.to_le_bytes()));
+    }
+    // Programs that know it take the file's own bytes, with see-through parts.
+    let png = std::fs::read(file).ok().filter(|b| b.starts_with(b"\x89PNG"));
+    // SAFETY: as in clip_files. 8 = a bitmap without a screen.
+    unsafe {
+        if OpenClipboard(w) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let m = memory(&b);
+        let ok = SetClipboardData(8, m) != 0;
+        if !ok {
+            GlobalFree(m);
+        }
+        if let Some(p) = png {
+            SetClipboardData(RegisterClipboardFormatW(wide("PNG").as_ptr()), memory(&p));
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
 pub fn clipped_text(w: H) -> Option<String> {
     // SAFETY: reads at most the size of the memory block.
     unsafe {
@@ -582,6 +612,23 @@ mod tests {
             assert_eq!(clipped_files(w), Some((v, false)));
             clip_text(w, "héllo");
             assert_eq!((clipped_text(w).as_deref(), clipped_files(w)), (Some("héllo"), None));
+            // A blue and a red pixel above a green and a white one.
+            crate::gfx::start();
+            let f = std::env::temp_dir().join(format!("satchel-clip-{}.bmp", std::process::id()));
+            let rows: [u8; 16] = [0, 255, 0, 255, 255, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0];
+            let head: Vec<u8> = [70i32, 0, 54, 40, 2, 2, 1 | 24 << 16, 0, 16, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()).collect();
+            fs::write(&f, [b"BM", &head[..], &rows[..]].concat()).unwrap();
+            assert!(!clip_picture(w, Path::new("C:\\not there.png")));
+            assert_eq!(clipped_text(w).as_deref(), Some("héllo"), "a failure changes nothing");
+            assert!(clip_picture(w, &f));
+            fs::remove_file(&f).unwrap();
+            assert!(OpenClipboard(w) != 0);
+            let m = GetClipboardData(8);
+            let b = std::slice::from_raw_parts(GlobalLock(m), 56).to_vec();
+            GlobalUnlock(m);
+            CloseClipboard();
+            assert_eq!(b[4..12], [2, 0, 0, 0, 2, 0, 0, 0]);
+            assert_eq!(b[40..], [0, 255, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
             clear_clipboard(w);
             assert_eq!(clipped_text(w), None);
         }

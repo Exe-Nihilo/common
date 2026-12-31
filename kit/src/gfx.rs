@@ -5,7 +5,7 @@ use crate::{
     lens::{Behind, Lens, Look},
     win::{self, *},
 };
-use std::{cell::RefCell, collections::HashMap, ptr::null_mut};
+use std::{cell::RefCell, collections::HashMap, ptr::null_mut, time::SystemTime};
 use theme::Rgb;
 
 type P = isize;
@@ -13,6 +13,8 @@ type P = isize;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RectF(f32, f32, f32, f32);
+#[repr(C)]
+struct PointF(f32, f32);
 #[repr(C)]
 struct Startup(u32, usize, i32, i32);
 
@@ -28,6 +30,7 @@ unsafe extern "system" {
     fn GdipSetTextRenderingHint(g: P, m: i32) -> i32;
     fn GdipSetClipRectI(g: P, x: i32, y: i32, w: i32, h: i32, mode: i32) -> i32;
     fn GdipResetClip(g: P) -> i32;
+    fn GdipCreateBitmapFromFile(file: *const u16, out: *mut P) -> i32;
     fn GdipCreateBitmapFromStream(s: *mut std::ffi::c_void, out: *mut P) -> i32;
     fn GdipGetImageWidth(b: P, w: *mut u32) -> i32;
     fn GdipGetImageHeight(b: P, h: *mut u32) -> i32;
@@ -41,8 +44,10 @@ unsafe extern "system" {
     fn GdipDeletePath(p: P) -> i32;
     fn GdipAddPathArc(p: P, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
     fn GdipAddPathRectangle(p: P, x: f32, y: f32, w: f32, h: f32) -> i32;
+    fn GdipAddPathLine(p: P, x: f32, y: f32, to_x: f32, to_y: f32) -> i32;
     fn GdipClosePathFigure(p: P) -> i32;
     fn GdipCreateSolidFill(c: u32, out: *mut P) -> i32;
+    fn GdipCreateLineBrush(from: *const PointF, to: *const PointF, a: u32, b: u32, wrap: i32, out: *mut P) -> i32;
     fn GdipDeleteBrush(b: P) -> i32;
     fn GdipFillPath(g: P, b: P, p: P) -> i32;
     fn GdipCreatePen1(c: u32, w: f32, unit: i32, out: *mut P) -> i32;
@@ -218,6 +223,34 @@ impl Canvas {
                 GdipDeleteBrush(b);
             }
         });
+    }
+
+    /// The outline of a tab, open at the bottom.
+    fn tab(&self, r: Rect, radius: f32, foot: f32, inset: f32, f: impl FnOnce(P)) {
+        let (l, t, right, b) = (r.l as f32 + inset, r.t as f32 + inset, r.r as f32 - inset, r.b as f32 - inset);
+        let (d, e) = (radius.min((right - l) / 2.0).min(b - t - foot).max(0.5) * 2.0, foot * 2.0);
+        if right - l < 2.0 || b - t < 2.0 {
+            return;
+        }
+        let mut p = 0;
+        // SAFETY: the path is deleted after use.
+        unsafe {
+            GdipCreatePath(0, &mut p);
+            if foot > 0.0 {
+                GdipAddPathArc(p, l - e, b - e, e, e, 90.0, -90.0);
+            } else {
+                GdipAddPathLine(p, l, b, l, b - 1.0);
+            }
+            GdipAddPathArc(p, l, t, d, d, 180.0, 90.0);
+            GdipAddPathArc(p, right - d, t, d, d, 270.0, 90.0);
+            if foot > 0.0 {
+                GdipAddPathArc(p, right, b - e, e, e, 180.0, -90.0);
+            } else {
+                GdipAddPathLine(p, right, b - 1.0, right, b);
+            }
+            f(p);
+            GdipDeletePath(p);
+        }
     }
 
     /// Drawn fully inside `r`.
@@ -437,6 +470,62 @@ pub fn resize(i: &Image, size: i32) -> Image {
     Image { w: size, h: size, px }
 }
 
+/// A whole picture file, in its own size: width, height and the pixels from the
+/// top, each as blue, green, red and how solid it is.
+pub fn picture_file(file: &std::path::Path) -> Option<(i32, i32, Vec<u32>)> {
+    let name = wide(&file.to_string_lossy());
+    let (mut b, mut out, mut g, mut w, mut h) = (0, 0, 0, 0u32, 0u32);
+    // SAFETY: as in `picture`. 5 = every pixel as it is.
+    unsafe {
+        if GdipCreateBitmapFromFile(name.as_ptr(), &mut b) != 0 || b == 0 {
+            return None;
+        }
+        GdipGetImageWidth(b, &mut w);
+        GdipGetImageHeight(b, &mut h);
+        let (w, h) = (w as i32, h as i32);
+        let mut px = vec![0u32; w as usize * h as usize];
+        let mut ok = !px.is_empty() && GdipCreateBitmapFromScan0(w, h, w * 4, 0x26200A, px.as_mut_ptr(), &mut out) == 0;
+        if ok {
+            GdipGetImageGraphicsContext(out, &mut g);
+            GdipSetInterpolationMode(g, 5);
+            GdipSetPixelOffsetMode(g, 4);
+            ok = GdipDrawImageRectRectI(g, b, 0, 0, w, h, 0, 0, w, h, 2, 0, 0, 0) == 0;
+            GdipFlush(g, 1);
+            GdipDeleteGraphics(g);
+            GdipDisposeImage(out);
+        }
+        GdipDisposeImage(b);
+        ok.then_some((w, h, px))
+    }
+}
+
+/// A picture file made small enough for this much room, in its own shape.
+pub fn picture_fit(file: &std::path::Path, wide_: i32, high: i32) -> Option<Image> {
+    let (w, h, px) = picture_file(file)?;
+    let by = (wide_ as f32 / w as f32).min(high as f32 / h as f32).min(1.0);
+    let (nw, nh) = (((w as f32 * by) as i32).max(1), ((h as f32 * by) as i32).max(1));
+    let mut out = Vec::with_capacity((nw * nh) as usize);
+    for y in 0..nh {
+        let (t, b) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
+        for x in 0..nw {
+            let (l, r) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
+            // The average of all that ends up in this pixel.
+            let mut sum = [0u32; 5];
+            for yy in t..b {
+                for p in &px[(yy * w + l) as usize..(yy * w + r) as usize] {
+                    let [b, g, r, a] = p.to_le_bytes().map(u32::from);
+                    for (s, v) in sum.iter_mut().zip([r * a / 255, g * a / 255, b * a / 255, a, 1]) {
+                        *s += v;
+                    }
+                }
+            }
+            let a = sum[3].max(1);
+            out.push([(sum[0] * 255 / a).min(255) as u8, (sum[1] * 255 / a).min(255) as u8, (sum[2] * 255 / a).min(255) as u8, (sum[3] / sum[4]) as u8]);
+        }
+    }
+    Some(Image { w: nw, h: nh, px: out })
+}
+
 /// Reads a picture file from a stream and cuts a square out of its middle.
 pub fn picture(stream: *mut std::ffi::c_void, size: i32) -> Option<Image> {
     let (mut b, mut out, mut g) = (0, 0, 0);
@@ -509,10 +598,44 @@ pub fn panel(c: &mut Canvas, t: &theme::Theme, scale: f32, edge: Rgb) {
     c.stroke(all, radius, t.border * scale, edge);
 }
 
+/// A tab without what is on it. Returns the colour for its text. Draw the one in
+/// front last, then `tab_line`. Codex draws its own from the same `theme::Tab`.
+pub fn tab(c: &Canvas, t: &theme::Theme, scale: f32, r: Rect, on: bool, over: bool) -> Rgb {
+    let look = t.tab(on as u8 as f32, over as u8 as f32);
+    let px = |n: f32| (n * scale).round() as i32;
+    let r = Rect { t: r.t + px(look.drop), ..r };
+    let (radius, foot, thin) = (look.radius * scale, look.foot * scale, scale.round().max(1.0));
+    // SAFETY: the brush and the pen are deleted after use. 3 = mirrored outside of
+    // it, so rounding never puts the wrong colour on an edge.
+    unsafe {
+        let (mut b, mut pen) = (0, 0);
+        GdipCreateLineBrush(&PointF(0.0, r.t as f32), &PointF(0.0, r.b as f32), argb(look.top.0, look.top.1), argb(look.bottom.0, look.bottom.1), 3, &mut b);
+        c.tab(r, radius, foot, 0.0, |p| {
+            GdipFillPath(c.g, b, p);
+        });
+        GdipDeleteBrush(b);
+        GdipCreatePen1(argb(look.edge.0, look.edge.1), thin, 2, &mut pen);
+        c.tab(r, radius, foot, thin / 2.0, |p| {
+            GdipDrawPath(c.g, pen, p);
+        });
+        GdipDeletePen(pen);
+    }
+    look.text
+}
+
+/// The line that tabs stand on, from `l` to `r`, open under the one in front.
+pub fn tab_line(c: &Canvas, t: &theme::Theme, scale: f32, l: i32, r: i32, front: Rect) {
+    let (color, a) = t.tab_line();
+    let (foot, thin) = ((t.tab(1.0, 0.0).foot * scale) as i32, scale.round().max(1.0) as i32);
+    for (l, r) in [(l, front.l - foot), (front.r + foot, r)] {
+        c.fill(Rect { l, t: front.b - thin, r, b: front.b }, 0.0, color, a);
+    }
+}
+
 /// Close, maximise and minimise at the right end of a window's top strip, in that
 /// order. `mid` is the middle of what else is in the strip. Maximised they fill the
 /// corner of the screen, so the mouse can't miss them; in a window they are small.
-/// Returns where each one can be clicked. Grimoire draws its own the same way.
+/// Returns where each one can be clicked. Codex draws its own the same way.
 pub fn window_buttons(c: &Canvas, t: &theme::Theme, scale: f32, strip: Rect, mid: i32, whole: bool, hot: Option<usize>) -> [Rect; 3] {
     let px = |n: f32| (n * scale).round() as i32;
     let (wide, end) = if whole { (px(46.0), strip.r) } else { (px(30.0), strip.r - px(6.0)) };
@@ -725,6 +848,9 @@ pub enum Source {
     Handle(H),
 }
 
+/// Tells one build of a program from the next.
+type Stamp = Option<(SystemTime, u64)>;
+
 /// Loaded icons, kept both as they are and in the theme's colours.
 #[derive(Default)]
 pub struct Icons {
@@ -741,12 +867,16 @@ pub struct Icons {
     cuts: HashMap<(Source, i32), Option<Image>>,
     /// Whether white parts are see-through.
     pub cut: bool,
+    /// The programs that icons came from, as they were then, and those that
+    /// have changed since.
+    files: HashMap<String, (Stamp, Stamp)>,
 }
 
 impl Icons {
     pub fn get(&mut self, s: &Source, size: i32, t: &theme::Theme) -> Option<&Image> {
         let key = (s.clone(), size);
         if !self.done.contains_key(&key) {
+            self.watch(s);
             let raw = self.raw.entry(key.clone()).or_insert_with(|| {
                 // Loaded larger and scaled down here, which looks cleaner.
                 let big = (size * 2).max(48);
@@ -799,6 +929,7 @@ impl Icons {
     }
     /// The colour an icon has by itself.
     pub fn own_color(&mut self, s: &Source) -> Option<Rgb> {
+        self.watch(s);
         *self.own.entry(s.clone()).or_insert_with(|| Self::load(s, 48).as_ref().and_then(main_color))
     }
     pub fn set_symbols(&mut self, s: HashMap<Source, Option<&'static str>>, c: HashMap<Source, Rgb>) {
@@ -815,12 +946,86 @@ impl Icons {
         self.logos.retain(|k, _| k.0 != *s);
         self.cuts.retain(|k, _| k.0 != *s);
         self.done.retain(|k, _| k.0 != *s);
+        self.own.remove(s);
     }
+    /// Remembers which build of a program an icon is from. Apps without a file
+    /// and those on the network, which may be slow to answer, are left out.
+    fn watch(&mut self, s: &Source) {
+        if let Source::File(p) = s
+            && p.get(1..3) == Some(":\\")
+            && p.to_lowercase().ends_with(".exe")
+            && !self.files.contains_key(p)
+        {
+            let now = stamp(p);
+            self.files.insert(p.clone(), (now, now));
+        }
+    }
+    /// Forgets the icons of programs that were replaced, and says whether there
+    /// were any. Call every few seconds.
+    pub fn renew(&mut self) -> bool {
+        let mut new = vec![];
+        for (p, (known, seen)) in &mut self.files {
+            let now = stamp(p);
+            // Gone or still being written, perhaps. The next look must agree.
+            if now.is_some() && now != *known && now == *seen {
+                *known = now;
+                new.push(Source::File(p.clone()));
+            }
+            *seen = now;
+        }
+        new.iter().for_each(|s| self.forget(s));
+        !new.is_empty()
+    }
+}
+
+fn stamp(p: &str) -> Stamp {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_program_shows_its_new_icon() {
+        let d = std::env::temp_dir().join(format!("kit-icons-{}", std::process::id())).join("target").join("release");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("app.exe");
+        let windows = std::path::PathBuf::from(std::env::var("WINDIR").unwrap());
+        std::fs::copy(windows.join("explorer.exe"), &f).unwrap();
+        let (mut icons, t, s) = (Icons::default(), theme::Theme::default(), Source::File(f.to_string_lossy().into()));
+        let look = |i: &mut Icons| i.get(&s, 24, &t).map(|i| i.px.clone());
+        let old = look(&mut icons);
+        assert!(old.is_some());
+        assert!(!icons.renew() && !icons.renew(), "nothing changed");
+        std::fs::remove_file(&f).unwrap();
+        assert!(!icons.renew() && !icons.renew(), "it may be back soon");
+        assert!(look(&mut icons) == old, "and keeps its icon until then");
+        std::fs::copy(windows.join("regedit.exe"), &f).unwrap();
+        assert!(!icons.renew(), "perhaps still being written");
+        assert!(icons.renew());
+        let new = look(&mut icons);
+        assert!(new.is_some() && new != old);
+        assert!(!icons.renew(), "reported once");
+        let _ = std::fs::remove_dir_all(d.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn the_tab_in_front_opens_into_the_page() {
+        start();
+        let mut t = theme::Theme::default();
+        (t.blur, t.radius) = (theme::Blur::Glass, 12.0);
+        let mut c = Canvas::new(140, 34);
+        let front = Rect::new(20, 0, 100, 30);
+        tab(&c, &t, 1.0, front, true, false);
+        tab_line(&c, &t, 1.0, 0, 140, front);
+        let a = |c: &mut Canvas, x: usize, y: usize| c.px()[y * 140 + x] >> 24;
+        assert!(a(&mut c, 70, 0) > a(&mut c, 70, 5) && a(&mut c, 70, 5) > a(&mut c, 70, 20), "an edge, then it fades");
+        assert!(a(&mut c, 70, 29) < 8, "no line under it");
+        assert!(a(&mut c, 5, 29) > 30 && a(&mut c, 135, 29) > 30, "a line beside it");
+        assert!(a(&mut c, 20, 0) < 20, "a round corner");
+    }
 
     #[test]
     fn icons_become_shades_of_the_theme() {

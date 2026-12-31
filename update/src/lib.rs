@@ -1,6 +1,6 @@
 //! Updates for our programs from their releases on GitHub.
 //!
-//! A release has the program, such as `grimoire.exe`, and `update.txt`, which
+//! A release has the program, such as `codex.exe`, and `update.txt`, which
 //! names the version and the program's checksum and is signed. Nothing is
 //! installed unless the signature fits the key built into the program, so
 //! someone who can change the release still can't get their own code installed.

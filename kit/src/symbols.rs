@@ -8,7 +8,7 @@ pub const ALL: [(&str, &str, &str); 88] = [
     ("Terminal", "\u{E756}", "script terminal cmd powershell pwsh wezterm alacritty warp putty console bash wt windowsterminal"),
     ("Open folder", "\u{E838}", "satchel"),
     ("Folder", "\u{E8B7}", "explorer files totalcmd commander filezilla winscp"),
-    ("Book", "\u{E82D}", "grimoire obsidian kindle calibre notion"),
+    ("Book", "\u{E82D}", "codex obsidian kindle calibre notion"),
     ("Library", "\u{E8F1}", "logos zotero bible verbum"),
     ("Code", "\u{E943}", "rider rider64 code cursor windsurf zed idea64 intellij pycharm pycharm64 webstorm webstorm64 clion clion64 rustrover devenv studio64 sublime vscodium neovim nvim visualstudio visual"),
     ("Speech bubble", "\u{E8BD}", "discord whatsapp telegram signal messenger chat vesktop"),

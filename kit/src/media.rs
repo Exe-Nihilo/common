@@ -128,7 +128,7 @@ impl Media {
     }
 }
 
-fn made(f: impl FnOnce(*mut Ptr) -> i32) -> Option<Com> {
+pub(crate) fn made(f: impl FnOnce(*mut Ptr) -> i32) -> Option<Com> {
     let mut p = null_mut();
     let ok = f(&mut p) >= 0;
     (ok && !p.is_null()).then(|| Com(p))
@@ -138,7 +138,7 @@ fn made(f: impl FnOnce(*mut Ptr) -> i32) -> Option<Com> {
 ///
 /// # Safety
 /// Entry `i` must be a plain getter for a `T`.
-unsafe fn get<T: Default>(c: &Com, i: usize) -> Option<T> {
+pub(crate) unsafe fn get<T: Default>(c: &Com, i: usize) -> Option<T> {
     let mut v = T::default();
     // SAFETY: see above.
     (unsafe { (c.f::<extern "system" fn(Ptr, *mut T) -> i32>(i))(c.0, &mut v) } >= 0).then_some(v)
@@ -146,14 +146,14 @@ unsafe fn get<T: Default>(c: &Com, i: usize) -> Option<T> {
 
 /// # Safety
 /// Entry `i` must be a getter for an object.
-unsafe fn object(c: &Com, i: usize) -> Option<Com> {
+pub(crate) unsafe fn object(c: &Com, i: usize) -> Option<Com> {
     // SAFETY: see above.
     made(|p| unsafe { (c.f::<Get>(i))(c.0, p) })
 }
 
 /// # Safety
 /// Entry `i` must be a getter for a string.
-unsafe fn string(c: &Com, i: usize) -> String {
+pub(crate) unsafe fn string(c: &Com, i: usize) -> String {
     // SAFETY: the string is ours and freed once; its length comes with it.
     unsafe {
         let s: H = get(c, i).unwrap_or_default();
@@ -183,23 +183,31 @@ fn wait(op: Com) -> Option<Com> {
     }
 }
 
+/// What an operation gives, once it is done.
+///
 /// # Safety
-/// Entry `i` must start an operation that gives an object.
-unsafe fn later(c: &Com, i: usize) -> Option<Com> {
+/// `op` must be an operation that gives an object.
+pub(crate) unsafe fn later(op: Com) -> Option<Com> {
     // SAFETY: entry 8 of a finished operation is GetResults.
-    unsafe { object(&wait(object(c, i)?)?, 8) }
+    unsafe { object(&wait(op)?, 8) }
 }
 
-fn manager() -> Option<Com> {
-    let name = wide(MANAGER);
-    // SAFETY: the name is live and its string freed; 6 is RequestAsync.
+/// The static side of a class of Windows.
+pub(crate) fn factory(class: &str, id: &Guid) -> Option<Com> {
+    let name = wide(class);
+    // SAFETY: the name is live and its string freed.
     unsafe {
         let mut s = 0;
         WindowsCreateString(name.as_ptr(), name.len() as u32 - 1, &mut s);
-        let f = made(|p| RoGetActivationFactory(s, &STATICS, p));
+        let f = made(|p| RoGetActivationFactory(s, id, p));
         WindowsDeleteString(s);
-        later(&f?, 6)
+        f
     }
+}
+
+fn manager() -> Option<Com> {
+    // SAFETY: 6 is RequestAsync.
+    unsafe { later(object(&factory(MANAGER, &STATICS)?, 6)?) }
 }
 
 fn status(s: &Com) -> i32 {
@@ -231,7 +239,7 @@ fn session(m: &Com) -> Option<Com> {
 fn cover(song: &Com) -> Option<Cover> {
     // SAFETY: 15 is the thumbnail, a reference of which 6 is OpenReadAsync.
     unsafe {
-        let s = later(&object(song, 15)?, 6)?;
+        let s = later(object(&object(song, 15)?, 6)?)?;
         let s = made(|p| CreateStreamOverRandomAccessStream(s.0, &ISTREAM, p))?;
         gfx::picture(s.0, COVER).map(|i| Cover(Arc::new(i)))
     }
@@ -242,7 +250,7 @@ fn look(s: &Com, before: Option<&Now>, tries: &mut u32) -> Option<Now> {
     // SAFETY: the entries are those of the session, its song (7), its times
     // (8) and its playback state (9), as in Windows' own header.
     unsafe {
-        let song = later(s, 7)?;
+        let song = later(object(s, 7)?)?;
         let info = object(s, 9)?;
         let can = |i| object(&info, 6).and_then(|c| get::<u8>(&c, i)).unwrap_or(0) != 0;
         let times = object(s, 8);

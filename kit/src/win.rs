@@ -1042,6 +1042,18 @@ pub fn cursor() -> Point {
     p
 }
 
+/// Keeps a window above another one of ours, and hides it along with that.
+pub fn belongs_to(w: H, owner: H) {
+    // SAFETY: our own windows. -8 = the owner.
+    unsafe { SetWindowLongPtrW(w, -8, owner) };
+}
+
+/// What bars leave free of the main screen.
+pub fn free_screen() -> Option<Rect> {
+    // SAFETY: a plain query. 1 = the main screen.
+    room(unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, 1) }).map(|r| r.0)
+}
+
 /// Whether a window is maximised, and whether it still has a frame. Programs
 /// take the frame off to fill the screen.
 pub fn maximised(w: H) -> (bool, bool) {
@@ -1086,18 +1098,61 @@ pub struct WindowPos {
     flags: u32,
 }
 
-/// Where a maximised window goes, and its screen. Windows pushes one that
-/// covers the whole screen back over the edges, so that leaves a line free.
+/// Whether Windows' taskbar slides in when the mouse is at the edge. Sanctum
+/// sets it to that as well, but then hides it.
+fn taskbar_slides() -> bool {
+    let mut d = AppBarData { size: size_of::<AppBarData>() as u32, hwnd: 0, callback: 0, edge: 0, rc: Rect::default(), lp: 0 };
+    // SAFETY: plain queries with live arguments. 4 = how the taskbar is set.
+    unsafe { SHAppBarMessage(4, &mut d) & 1 != 0 && find_all("Shell_TrayWnd").iter().any(|w| IsWindowVisible(*w) != 0) }
+}
+
+/// Windows pushes a maximised window with a title bar over the edges when it
+/// covers the whole screen. The thin border is a part of the title bar, so
+/// without it the window stays where it is.
+fn border(w: H, on: bool) {
+    // SAFETY: own window. -16 = style, 0x80_0000 = that border, 0x40_0000 = the
+    // rest of the title bar, which menus don't have.
+    unsafe {
+        let old = GetWindowLongPtrW(w, -16);
+        let new = if on { old | 0x80_0000 } else { old & !0x80_0000 };
+        if new != old && old & 0x40_0000 != 0 {
+            SetWindowLongPtrW(w, -16, new);
+        }
+    }
+}
+
+/// Where a maximised window goes, and its screen. A line stays free for a
+/// taskbar that slides in there.
 fn room(monitor: H) -> Option<(Rect, Rect)> {
     let mut i = MonitorInfo { size: size_of::<MonitorInfo>() as u32, monitor: Rect::default(), work: Rect::default(), flags: 0 };
     // SAFETY: fills in one struct.
     let ok = unsafe { GetMonitorInfoW(monitor, &mut i) } != 0;
-    i.work.b -= (i.work == i.monitor) as i32;
+    i.work.b -= (i.work == i.monitor && taskbar_slides()) as i32;
     ok.then_some((i.work, i.monitor))
 }
 
 /// Windows lets a maximised window hang over the screen's edges, and its blur
-/// fails there. This makes it fill the free screen instead.
+/// fails there. This makes it fill the free screen instead. For message 0x46,
+/// which comes before a window moves.
+///
+/// # Safety
+/// `w` is a window of this thread and `lp` came with that message.
+pub unsafe fn before_move(w: H, wp: usize, lp: isize) -> isize {
+    // SAFETY: see above.
+    unsafe {
+        let zoomed = IsZoomed(w) != 0;
+        if IsIconic(w) == 0 {
+            border(w, !zoomed);
+        }
+        let result = DefWindowProcW(w, 0x46, wp, lp);
+        if zoomed {
+            fit_maximised(&mut *(lp as *mut WindowPos));
+        }
+        result
+    }
+}
+
+/// Only this part of `before_move`, for programs that still call it themselves.
 pub fn fit_maximised(p: &mut WindowPos) {
     let r = Rect::new(p.x, p.y, p.w, p.h);
     // SAFETY: a plain query. 1 and 2 in the flags = keeps its size, its place.
@@ -1286,6 +1341,50 @@ fn item_name(i: &Com, kind: u32) -> Option<String> {
         (i.f::<extern "system" fn(Ptr, u32, *mut *mut u16) -> i32>(5))(i.0, kind, &mut p);
         take(p)
     }
+}
+
+/// What a program registered to be told about clicks on its notifications.
+pub fn toast_activator(id: &str) -> Option<Guid> {
+    #[link(name = "ole32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CLSIDFromString(s: *const u16, out: *mut Guid) -> i32;
+    }
+    const ITEM2: Guid = Guid(0x7e9fb0d3, 0x919f, 0x4307, [0xab, 0x2e, 0x9b, 0x18, 0x60, 0x31, 0x0c, 0x93]);
+    const ACTIVATOR: PropKey = PropKey(APP_ID.0, 26);
+    let (k, n) = (wide(&format!("AppUserModelId\\{id}")), wide("CustomActivator"));
+    let (mut b, mut size, mut kind) = ([0u16; 64], 126u32, 0);
+    let mut g = Guid(0, 0, 0, [0; 8]);
+    // SAFETY: the size of the buffer is passed along, with room for a zero;
+    // 0x80000000 = the classes of all programs, 2 = text.
+    unsafe {
+        if RegGetValueW(0x8000_0000_u32 as i32 as isize, k.as_ptr(), n.as_ptr(), 2, &mut kind, b.as_mut_ptr().cast(), &mut size) == 0 && CLSIDFromString(b.as_ptr(), &mut g) >= 0 {
+            return Some(g);
+        }
+    }
+    // Older ones have it in their shortcut in the Start menu.
+    let mut dirs: Vec<_> = ["APPDATA", "PROGRAMDATA"].iter().filter_map(std::env::var_os).map(|d| std::path::Path::new(&d).join("Microsoft\\Windows\\Start Menu\\Programs")).collect();
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(p);
+                continue;
+            }
+            if p.extension().is_none_or(|x| x != "lnk") {
+                continue;
+            }
+            let Some(i) = item(&p.to_string_lossy(), &ITEM2) else { continue };
+            let mut s = null_mut();
+            // SAFETY: entries 16 and 13 of IShellItem2 are GetString and GetCLSID.
+            unsafe {
+                (i.f::<extern "system" fn(Ptr, *const PropKey, *mut *mut u16) -> i32>(16))(i.0, &APP_ID, &mut s);
+                if take(s).is_some_and(|s| s.eq_ignore_ascii_case(id)) && (i.f::<extern "system" fn(Ptr, *const PropKey, *mut Guid) -> i32>(13))(i.0, &ACTIVATOR, &mut g) == 0 && g.0 != 0 {
+                    return Some(g);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Every app in the Start menu as (name, id). Launch with `shell:AppsFolder\id`.

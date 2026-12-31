@@ -10,8 +10,10 @@ pub mod lens;
 pub mod magnify;
 pub mod media;
 pub mod net;
+pub mod notice;
 pub mod sound;
 pub mod symbols;
+pub mod toasts;
 pub mod win;
 
 /// What the user chose in Sanctum for "terminal", "editor" and so on: (name,

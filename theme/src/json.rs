@@ -1,4 +1,4 @@
-//! A small JSON reader and writer, shared by the shell and Grimoire.
+//! A small JSON reader and writer, shared by the shell and Codex.
 
 use std::fmt::Write;
 

@@ -1,10 +1,10 @@
 # common
 
-Libraries that Sanctum, Satchel, Script and Grimoire share. They have to be in a
+Libraries that Sanctum, Satchel, Script and Codex share. They have to be in a
 folder next to this one. Written without any third-party libraries.
 
     icon      draws a program's icon while it is built (Satchel, Script)
-    kit       drawing, glass, Windows calls, file operations (all but Grimoire)
+    kit       drawing, glass, pop-up notices, Windows calls, file operations (all but Codex)
     theme     reads, writes and watches the master theme
     update    gets new versions of a program from its releases on GitHub
 

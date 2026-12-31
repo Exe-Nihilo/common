@@ -235,6 +235,47 @@ fn builtin_toml(spec: &str) -> String {
     out
 }
 
+/// Something a program tells in a small pop-up in its corner, or in that of the
+/// screen. It never takes the keyboard and stays until it is closed. The `kit`
+/// library shows one in a window of its own, Codex draws it itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Notice {
+    pub title: String,
+    pub text: String,
+    /// What can be done about it. Empty: nothing.
+    pub button: String,
+    /// Something is being done that takes a while.
+    pub busy: bool,
+    /// Something went wrong.
+    pub bad: bool,
+}
+
+impl Notice {
+    /// Before the scale of the screen: how wide it is, the room inside, and how
+    /// far it stays from the corner.
+    pub const WIDTH: f32 = 340.0;
+    pub const PAD: f32 = 14.0;
+    pub const AWAY: f32 = 16.0;
+}
+
+/// How to draw a tab. It has round corners at the top and stands on a line. The
+/// one in front opens into the page below: its fill runs out towards the bottom
+/// and the line stops at its feet. Colours come with their strength, sizes are
+/// before the scale of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tab {
+    pub top: (Rgb, f32),
+    pub bottom: (Rgb, f32),
+    pub edge: (Rgb, f32),
+
+    /// How far the feet curve out onto the line.
+    pub foot: f32,
+    /// How much lower it is than the one in front.
+    pub drop: f32,
+    pub text: Rgb,
+    pub radius: f32,
+}
+
 impl Default for Theme {
     fn default() -> Self {
         Self::from_omarchy(BUILTIN[0].0, &builtin_toml(BUILTIN[0].1)).expect("built-in theme is valid")
@@ -497,6 +538,34 @@ impl Theme {
     /// What the mouse is on.
     pub fn hover(&self) -> (Rgb, f32) {
         if self.blur == Blur::Glass { (self.fg.mix(self.accent, 0.4), 0.07) } else { (self.raised(), 1.0) }
+    }
+    /// A tab. `on` is how much it is the one in front and `over` how much the
+    /// mouse is on it, from 0 to 1, so programs can fade between them.
+    pub fn tab(&self, on: f32, over: f32) -> Tab {
+        let blend = |a: (Rgb, f32), b: (Rgb, f32), k: f32| (a.0.mix(b.0, k), a.1 + (b.1 - a.1) * k);
+        let glass = self.blur == Blur::Glass;
+        let (top, bottom, edge) = if glass {
+            // Without the accent: a tint of it turns muddy over what shines through.
+            ((self.fg, 0.05), (self.fg, 0.0), (Self::edge_color(self.line()), 0.2))
+        } else {
+            ((self.bg.mix(self.fg, 0.04), 1.0), (self.bg, 1.0), (self.line(), 1.0))
+        };
+        // At rest it is only an outline, and the mouse brings less than the front has.
+        let rest = (top.0, top.1 * 0.7 * over);
+        let quiet = if glass { self.quiet() } else { self.muted() };
+        Tab {
+            top: blend(rest, top, on),
+            bottom: blend(rest, bottom, on),
+            edge: (edge.0, edge.1 * (0.4 + 0.6 * on)),
+            foot: 5.0 * on,
+            drop: 3.0 * (1.0 - on),
+            text: quiet.mix(self.fg, on.max(over * 0.6)),
+            radius: (self.radius * 0.6).min(10.0),
+        }
+    }
+    /// The line that tabs stand on, the same as the edge of the one in front.
+    pub fn tab_line(&self) -> (Rgb, f32) {
+        self.tab(1.0, 0.0).edge
     }
     /// Where something can be typed.
     pub fn field(&self) -> (Rgb, f32) {
@@ -810,6 +879,22 @@ mod tests {
         let back = Theme::from_json(&t.to_json()).unwrap();
         assert!(back.see_through() && back.seen(true).window() == 1.0 && back.seen(false).window() == 0.5);
         assert!(back.seen(false).pane() < back.seen(true).pane());
+    }
+
+    #[test]
+    fn the_tab_in_front_stands_out() {
+        for blur in [Blur::None, Blur::Glass] {
+            for (name, _) in BUILTIN {
+                let t = Theme { blur, ..Store::original(name).unwrap() };
+                let (front, over, rest) = (t.tab(1.0, 0.0), t.tab(0.0, 1.0), t.tab(0.0, 0.0));
+                assert!(front.text == t.fg && rest.text != t.fg, "{name}");
+                assert!(rest.top.1 < over.top.1 && over.top.1 < front.top.1, "{name}");
+                assert_eq!((rest.top.1, rest.foot, front.drop), (0.0, 0.0, 0.0));
+                assert!(rest.edge.1 < front.edge.1 && t.tab_line() == front.edge && rest.drop > 0.0);
+                // It opens into the page: nothing of its own is left at the bottom.
+                assert!(front.bottom.1 == 0.0 || front.bottom == (t.bg, 1.0), "{name}");
+            }
+        }
     }
 
     #[test]
